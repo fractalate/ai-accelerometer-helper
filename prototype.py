@@ -110,7 +110,7 @@ noisy_tensor, target_tensor = load_simulation_accelerometer_in_space_data(
         "y",
         "z",
     ],
-    # XXX I need velocity so I can chunk each run into shorter segments so we can train arbitrarily length simulations, but I'm not sure where this data belongs?
+    # XXX I need velocity so I can chunk each run into shorter segments so we can train arbitrarily length simulations (the model needs to know initial velocity for the segment it's looking at), but I'm not sure where this data belongs? maybe as a model parameter? but can varying parameters feed into a single trained model?
     extra_target_columns=[
         "velocity_x",
         "velocity_y",
