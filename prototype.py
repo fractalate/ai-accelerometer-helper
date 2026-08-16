@@ -1,35 +1,142 @@
+from collections import defaultdict
 import json
 import numpy as np
-import pandas as pd
 import torch
 from torch import nn
+from typing import List, Tuple
+from pathlib import Path
 from torch.utils.data import Dataset, DataLoader
+import pyarrow.parquet as pq
+import re
 
-NUM_SAMPLES = 256  # Per second.
+
+def load_simulation_accelerometer_in_space_data(
+    in_dir: Path,
+    noisy_columns: List[str],
+    target_columns: List[str],
+    extra_target_columns: List[str],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    simulations = defaultdict(dict)
+    number_of_samples = -1
+
+    # Look through the dir for the noisy and target data files.
+    # Keep track of the
+    for file in in_dir.iterdir():
+        if not file.is_file():
+            continue
+
+        m = re.match(r"^(noisy|target)_(\d+).parquet$", file.name)
+        if not m:
+            continue
+
+        kind = m.group(1)
+        simulation_no = int(m.group(2))
+
+        num_rows = pq.read_metadata(file).num_rows
+        if number_of_samples == -1:
+            number_of_samples = num_rows
+        elif number_of_samples != num_rows:
+            raise RuntimeError(f"found {num_rows} rows in {file} but expected {number_of_samples} based on previously seen files. corrupt simulation data?")
+
+        simulations[simulation_no][kind] = file
+
+    for simulation_no, files in list(simulations.items()):
+        if "noisy" not in files:
+            print(f"warning: {simulation_no=} has no noisy file. skipping")
+            del simulations[simulation_no]
+            continue
+
+        if "target" not in files:
+            print(f"warning: {simulation_no=} has no target file. skipping")
+            del simulations[simulation_no]
+            continue
+
+    if not simulations:
+        raise RuntimeError("no simulation data to load. is it the right directory?")
+
+    noisy_tensor = torch.Tensor(size=(len(simulations), len(noisy_columns), number_of_samples))
+    target_tensor = torch.Tensor(size=(len(simulations), len(target_columns), number_of_samples))
+    extra_target_tensor = torch.Tensor(size=(len(simulations), len(extra_target_columns), number_of_samples))
+
+    def load_column(table, column):
+        data = table[column].to_numpy().copy()
+
+        # for time, we're interested in the delta time
+        if column == "time":
+            data[1:] = data[1:] - data[:-1]
+            data[0] = 0
+
+        return data
+
+    for simulation_index, files in enumerate(simulations.values()):
+        noisy_table = pq.read_table(
+            files["noisy"], 
+            columns=noisy_columns,
+        )
+        for column_index, column in enumerate(noisy_columns):
+            data = load_column(noisy_table, column)
+            noisy_tensor[simulation_index, column_index, :] = torch.from_numpy(data)
+
+        target_table = pq.read_table(
+            files["target"], 
+            columns=target_columns,
+        )
+        for column_index, column in enumerate(target_columns):
+            data = load_column(target_table, column)
+            target_tensor[simulation_index, column_index, :] = torch.from_numpy(data)
+        for column_index, column in enumerate(extra_target_columns):
+            data = load_column(target_table, column)
+            extra_target_tensor[simulation_index, column_index, :] = torch.from_numpy(data)
+
+    return noisy_tensor, target_tensor
+
+
+noisy_tensor, target_tensor = load_simulation_accelerometer_in_space_data(
+    Path("/home/kate/projects/simulation-accelerometer-in-space/out"),
+    noisy_columns=[
+        "time",
+        "accelerometer_x",
+        "accelerometer_y",
+        "accelerometer_z",
+        "magnetometer_x",
+        "magnetometer_y",
+        "magnetometer_z",
+        "gyroscope_x",
+        "gyroscope_y",
+        "gyroscope_z",
+    ],
+    target_columns=[
+        "x",
+        "y",
+        "z",
+    ],
+    # XXX I need velocity so I can chunk each run into shorter segments so we can train arbitrarily length simulations, but I'm not sure where this data belongs?
+    extra_target_columns=[
+        "velocity_x",
+        "velocity_y",
+        "velocity_z",
+    ],
+)
+
+print(noisy_tensor.shape)
+print(target_tensor.shape)
+
+import sys
+sys.exit(0)
+
+
+simulation_nos.append(int(m.group(0)))
+
+
+pq.read_table("asdf")
+
+
 
 # Loads samples and associated labels. Translates time instances into the evenly spaced
 # samples.
-def load_samples_full(target_path: str, noisy_path: str):
-    # t,ax,ay,az,gx,gy,gz,mx,my,mz
-    df_noisy = pd.read_csv(noisy_path)
-    df_target = pd.read_csv(target_path)
-    t0 = df_target.iloc[0, 0]
+def load_(target_path: str, noisy_path: str):
+    pass
 
-    data = []
-    labels = []
-    for (_, row_target), (_, row_noisy) in zip(df_target.iterrows(), df_noisy.iterrows()):
-        t = row_target.iloc[0]
-        which_second = np.floor(t - t0)
-        which_subsample_of_second = ((t - t0) - np.floor(t - t0)) * NUM_SAMPLES
-        which_sample = which_second * NUM_SAMPLES + which_subsample_of_second
-        while len(data) < which_sample:
-            data.append(data[-1])
-            labels.append(labels[-1])
-        _,ax,ay,az,gx,gy,gz,mx,my,mz = row_noisy
-        data.append([ax,ay,az,gx,gy,gz,mx,my,mz])
-        _,ax,ay,az,gx,gy,gz,mx,my,mz = row_target
-        labels.append([ax,ay,az,gx,gy,gz,mx,my,mz])
-    return torch.Tensor(data), torch.Tensor(labels)
 
 def create_batches_from_samples(data):
     datas = []
