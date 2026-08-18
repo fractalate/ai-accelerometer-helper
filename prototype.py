@@ -1,6 +1,7 @@
 from collections import defaultdict
 import json
 import numpy as np
+import numpy.typing as npt
 import torch
 from torch import nn
 from typing import List, Tuple
@@ -10,12 +11,38 @@ import pyarrow.parquet as pq
 import re
 
 
+"""
+model inputs:
+
+accelerometer, magnetometer, gyroscope readings, and initial velocity
+
+(N, 1) + (N, 3) + (N, 3) + (N, 3) + (1, )
+
+(N, 10) samples 
+
+
+using the model:
+
+keep a rolling history of N accelerometer readings, run the model on that data to produce N etries of delta-velocity data points.
+
+
+"""
+
+
 def load_simulation_accelerometer_in_space_data(
     in_dir: Path,
     noisy_columns: List[str],
     target_columns: List[str],
-    extra_target_columns: List[str],
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> Tuple[npt.NDArray, npt.NDArray]:
+    """
+    Load noisy and target simulation data. Returns a pair of numpy arrays of shape:
+
+    * (number_of_simulations, len(noisy_columns), len(number_of_samples))
+    * (number_of_simulations, len(target_columns), len(number_of_samples))
+
+    where number_of_simulations and number_of_samples is determined from the simulation data that was loaded.
+    Data is loaded into columns in the order specified.
+    """
     simulations = defaultdict(dict)
     number_of_samples = -1
 
@@ -54,44 +81,131 @@ def load_simulation_accelerometer_in_space_data(
     if not simulations:
         raise RuntimeError("no simulation data to load. is it the right directory?")
 
-    noisy_tensor = torch.Tensor(size=(len(simulations), len(noisy_columns), number_of_samples))
-    target_tensor = torch.Tensor(size=(len(simulations), len(target_columns), number_of_samples))
-    extra_target_tensor = torch.Tensor(size=(len(simulations), len(extra_target_columns), number_of_samples))
+    noisy_data = []
+    target_data = []
 
-    def load_column(table, column):
-        data = table[column].to_numpy().copy()
-
-        # for time, we're interested in the delta time
-        if column == "time":
-            data[1:] = data[1:] - data[:-1]
-            data[0] = 0
-
-        return data
-
-    for simulation_index, files in enumerate(simulations.values()):
+    for files in simulations.values():
+        noisy_simulation_data = []
         noisy_table = pq.read_table(
             files["noisy"], 
             columns=noisy_columns,
         )
-        for column_index, column in enumerate(noisy_columns):
-            data = load_column(noisy_table, column)
-            noisy_tensor[simulation_index, column_index, :] = torch.from_numpy(data)
+        for column in noisy_columns:
+            data = noisy_table[column].to_numpy()
+            noisy_simulation_data.append(data)
+        noisy_data.append(noisy_simulation_data)
 
+        target_simulation_data = []
         target_table = pq.read_table(
             files["target"], 
             columns=target_columns,
         )
-        for column_index, column in enumerate(target_columns):
-            data = load_column(target_table, column)
-            target_tensor[simulation_index, column_index, :] = torch.from_numpy(data)
-        for column_index, column in enumerate(extra_target_columns):
-            data = load_column(target_table, column)
-            extra_target_tensor[simulation_index, column_index, :] = torch.from_numpy(data)
+        for column in target_columns:
+            data = target_table[column].to_numpy()
+            target_simulation_data.append(data)
+        target_data.append(target_simulation_data)
 
-    return noisy_tensor, target_tensor
+    return np.array(noisy_data), np.array(target_data)
 
 
-noisy_tensor, target_tensor = load_simulation_accelerometer_in_space_data(
+def split_train_and_test_sets(
+    noisy_data: npt.NDArray,
+    target_data: npt.NDArray,
+    training_fraction: float = 0.80,
+) -> Tuple[
+    Tuple[npt.NDArray, npt.NDArray],
+    Tuple[npt.NDArray, npt.NDArray],
+]:
+    number_of_simulations = noisy_data.shape[0]
+    number_of_training_simulations = max(
+        int(number_of_simulations * training_fraction),
+        1,
+    )
+    if number_of_simulations - number_of_training_simulations < 1:
+        raise RuntimeError(f"not enough simulation data in simulation with {number_of_simulations=}")
+
+    train_data = (
+        noisy_data[:number_of_training_simulations, :, :],
+        target_data[:number_of_training_simulations, :, :],
+    )
+    test_data = (
+        noisy_data[:number_of_training_simulations, :, :],
+        target_data[:number_of_training_simulations, :, :],
+    )
+
+    return train_data, test_data
+
+
+# XXX idk what to call these except for "frames", but it essentially splits the long-form data into predictible
+# sized batches of a certain length.
+def split_single_simulation_to_frames(
+    noisy_data: npt.NDArray,  # Shape should be (len(noisy_columns), number_of_samples)
+    target_data: npt.NDArray,  # Shape should be (len(target_columns), number_of_samples)
+    frame_length: int,
+    frame_stride: int,
+):
+    if frame_stride < 1:
+        raise ValueError(f"{frame_stride=} must be 1 or greater")
+
+    frame_start = 0
+    frame_end = frame_length
+    number_of_samples = noisy_data.shape[1]
+
+    # XXX I hate my naming in this function
+    noisy_result = []
+    target_result = []
+
+    while frame_end < number_of_samples:
+        noisy_frame_data = noisy_data[:, frame_start:frame_end]
+        target_frame_data = target_data[:, frame_start:frame_end]
+
+        noisy_result.append(noisy_frame_data)
+        target_result.append(target_frame_data)
+
+        frame_start += frame_stride
+        frame_end += frame_stride
+
+    return np.array(noisy_result), np.array(target_result)
+
+
+def split_to_frames(      
+    noisy_data: npt.NDArray,  # Shape should be (number_of_simulations, len(noisy_columns), number_of_samples)
+    target_data: npt.NDArray,  # Shape should be (number_of_simulations, len(target_columns), number_of_samples)
+    frame_length: int,
+    frame_stride: int,
+) -> Tuple[npt.NDArray, npt.NDArray]:
+    number_of_simulations = noisy_data.shape[0]
+
+    noisy_result = []
+    target_result = []
+
+    for i in range(number_of_simulations):
+        noisy_frames, target_frames = split_single_simulation_to_frames(
+            noisy_data[i, :, :],
+            target_data[i, :, :],
+            frame_length=frame_length,
+            frame_stride=frame_stride,
+        )
+        noisy_result.append(noisy_frames)
+        target_result.append(target_frames)
+
+    noisy_result = np.array(noisy_result)
+    target_result = np.array(target_result)
+
+    noisy_result = noisy_result.reshape(noisy_result.shape[0] * noisy_result.shape[1], *noisy_result.shape[2:])
+    target_result = target_result.reshape(target_result.shape[0] * target_result.shape[1], *target_result.shape[2:])
+
+    return noisy_result, target_result
+
+
+def normalize_frames(
+    noisy_data: npt.NDArray,
+    target_data: npt.NDArray,
+):
+    pass  # target data goes from absolute to delta for the frame
+
+
+noisy_data_raw, target_data_raw = load_simulation_accelerometer_in_space_data(
     Path("/home/kate/projects/simulation-accelerometer-in-space/out"),
     noisy_columns=[
         "time",
@@ -109,26 +223,39 @@ noisy_tensor, target_tensor = load_simulation_accelerometer_in_space_data(
         "x",
         "y",
         "z",
-    ],
-    # XXX I need velocity so I can chunk each run into shorter segments so we can train arbitrarily length simulations (the model needs to know initial velocity for the segment it's looking at), but I'm not sure where this data belongs? maybe as a model parameter? but can varying parameters feed into a single trained model?
-    extra_target_columns=[
         "velocity_x",
         "velocity_y",
         "velocity_z",
     ],
 )
 
-print(noisy_tensor.shape)
-print(target_tensor.shape)
+print(noisy_data_raw.shape)
+print(target_data_raw.shape)
+
+(
+    (train_noisy_data, train_target_data),
+    (test_noisy_data, test_target_data),
+) = split_train_and_test_sets(
+    noisy_data_raw,
+    target_data_raw,
+)
+
+noisy_data, target_data = split_to_frames(
+    train_noisy_data,
+    train_target_data,
+    frame_length=40,
+    frame_stride=20,
+)
+
+print(noisy_data.shape)
+print(target_data.shape)
 
 import sys
 sys.exit(0)
 
 
-simulation_nos.append(int(m.group(0)))
 
 
-pq.read_table("asdf")
 
 
 
