@@ -1,5 +1,4 @@
 from collections import defaultdict
-import json
 import numpy as np
 import numpy.typing as npt
 import torch
@@ -28,7 +27,7 @@ keep a rolling history of N accelerometer readings, run the model on that data t
 
 """
 
-FRAME_LENGTH = 20
+FRAME_LENGTH = 80
 
 
 def load_simulation_accelerometer_in_space_data(
@@ -166,11 +165,12 @@ def split_single_simulation_to_frames(
 
         frame_start += frame_stride
         frame_end += frame_stride
+        break  # XXX we have to assume velocity is 0 from the start so the rest of the samples are kinda non-useful in this version
 
     return np.array(noisy_result), np.array(target_result)
 
 
-def split_to_frames(      
+def split_to_frames(
     noisy_data: npt.NDArray,  # Shape should be (number_of_simulations, len(noisy_columns), number_of_samples)
     target_data: npt.NDArray,  # Shape should be (number_of_simulations, len(target_columns), number_of_samples)
     frame_length: int,
@@ -300,25 +300,48 @@ class NeuralNetwork(nn.Module):
         #self.stack = nn.Sequential(
         #    nn.Linear(10 * FRAME_LENGTH * 2, 3 * FRAME_LENGTH)
         #)
+        self.denoiser = nn.Sequential(
+            nn.Conv1d(10, 64, kernel_size=5, padding=2),
+            nn.ReLU(),
+            nn.Conv1d(64, 10, kernel_size=5, padding=2),
+        )
+        """
+        self.denoiser = nn.Sequential(
+            nn.Conv1d(input_size, 64, kernel_size=5, padding=2),
+            nn.ReLU(),
+            nn.Conv1d(64, input_size, kernel_size=5, padding=2),
+        )
+        """
         self.gru = nn.GRU(
             input_size=10,
-            hidden_size=100,
+            hidden_size=10 * 64,
+            num_layers=10,
+            batch_first=True,
+        )
+        self.output = nn.Linear(10 * 64, 3)
+        self.gru2 = nn.GRU(
+            input_size=3,
+            hidden_size=3 * 64,
             num_layers=2,
             batch_first=True,
         )
-        self.output = nn.Linear(100, 3)
+        self.output2 = nn.Linear(3 * 64, 3)
 
     def forward(self, x):
         x = x.transpose(1, 2)
+        noise_correction = self.denoiser(x.transpose(1, 2)).transpose(1, 2)
+        x = noise_correction + x
         x, _ = self.gru(x)
         x = self.output(x)
+        x, _ = self.gru2(x)
+        x = self.output2(x)
         x = x.transpose(1, 2)
         return x
 
 train_data = SensorDataset(train_noisy_data, train_target_data)
 test_data = SensorDataset(test_noisy_data, test_target_data)
 
-batch_size = 1
+batch_size = 256
 train_dataloader = DataLoader(train_data, batch_size=batch_size)
 test_dataloader = DataLoader(test_data, batch_size=batch_size)
 
@@ -387,19 +410,23 @@ for t in range(epochs):
     scheduler.step(loss)
 
     import random
-    k = random.randint(0, test_noisy_data.shape[0] - 1) # fewer test cases than train cases!
+    k = 0 #random.randint(0, test_noisy_data.shape[0] - 1) # fewer test cases than train cases!
 
     X, y = train_noisy_data[k:k+1,:,:].to(device), train_target_data[k:k+1,:,:].to(device)
-    scale = X[:,1:4,:].abs().sum() / (20 * 3)
     pred = model(X)
-    print(pred.shape, y.shape)
-    print("train sample pred:", (pred - y)[0,:,16:] / scale)
+    print("training sample result")
+    print((pred - y)[0,:,-5:])
+    print(pred[0,:,-5:])
+    print(y[0,:,-5:])
+    print()
 
+    """
     X, y = test_noisy_data[k:k+1,:,:].to(device), test_target_data[k:k+1,:,:].to(device)
     scale = X[:,1:4,:].abs().sum() / (20 * 3)
     pred = model(X)
     print(pred.shape, y.shape)
-    print("test sample pred:", (pred - y)[0,:,16:] / scale)
+    print("test sample pred:", (pred - y)[0,:,-5:], y[0,:,-1])
+    """
 
 print("Done!")
 
